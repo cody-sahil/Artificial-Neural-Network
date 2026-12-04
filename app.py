@@ -34,6 +34,38 @@ with open(MODEL_PATH, "rb") as f:
 
 N_FEATURES = len(FEATURES)
 
+# --- Pull weights out once and run the forward pass in pure NumPy. ---
+# This avoids model.predict() (XLA / tf.function compile), which is what
+# crashes small Render instances and produces an empty response.
+LAYERS = []
+for layer in model.layers:
+    w = layer.get_weights()
+    if len(w) == 2:  # Dense: kernel, bias
+        act = getattr(layer.activation, "__name__", "linear")
+        LAYERS.append((w[0].astype("float32"), w[1].astype("float32"), act))
+
+del model  # free TensorFlow memory
+
+
+def _activate(z, name):
+    if name == "relu":
+        return np.maximum(z, 0)
+    if name == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-z))
+    if name == "tanh":
+        return np.tanh(z)
+    if name == "softmax":
+        e = np.exp(z - z.max(axis=-1, keepdims=True))
+        return e / e.sum(axis=-1, keepdims=True)
+    return z
+
+
+def forward(x):
+    for W, b, act in LAYERS:
+        x = _activate(x @ W + b, act)
+    return x
+
+
 app = Flask(__name__)
 
 # --------------------------------------------------------------------------
@@ -306,7 +338,10 @@ PAGE = """
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({features: values})
       });
-      const d = await r.json();
+      const txt = await r.text();
+      let d;
+      try { d = JSON.parse(txt); }
+      catch (_) { throw new Error('Server returned an empty/invalid response (status ' + r.status + '). Check Render logs.'); }
       if (!r.ok) throw new Error(d.error || 'Prediction failed');
 
       resBox.style.display = 'block';
@@ -364,7 +399,7 @@ def predict():
         if not np.isfinite(x).all():
             return jsonify(error="Please fill every field with a valid number."), 400
 
-        prob = float(model.predict(x, verbose=0).reshape(-1)[0])
+        prob = float(forward(x).reshape(-1)[0])
         pred = int(prob >= THRESHOLD)
         confidence = prob if pred == 1 else 1 - prob
         return jsonify(
